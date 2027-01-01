@@ -40,12 +40,40 @@ function verifySignature(rawBody, signatureHeader, appSecret) {
   return crypto.timingSafeEqual(expectedBuf, receivedBuf);
 }
 
-export function formatPricingMessage(pricingPlans = []) {
+const DEFAULT_AUTO_REPLIES = {
+  pricingHeader: 'Here are our FSSAI License Renewal Plans:',
+  pricingFooter: 'How would you like to proceed?',
+  pricingEmptyText: 'Please contact our team for the latest FSSAI renewal pricing.',
+  docsButtonTitle: 'Required Documents',
+  docsReplyText: [
+    'Please share the following documents for your FSSAI License Renewal:',
+    '1. Existing FSSAI License copy',
+    '2. Aadhaar & PAN card',
+    '3. Passport-size photo',
+    '4. Address proof (electricity bill / rent agreement)',
+    '',
+    'You can reply directly here with the documents or photos.',
+  ].join('\n'),
+  renewButtonTitle: 'Start Renewal',
+  renewReplyText:
+    'Thank you! Our FSSAI compliance team has received your renewal request and will contact you shortly to complete the process.',
+};
+
+export function formatPricingMessage(pricingPlans = [], autoReplies = {}) {
   const activePlans = pricingPlans.filter((p) => p && p.isActive !== false);
 
   if (activePlans.length === 0) {
-    return 'Please contact our team for the latest FSSAI renewal pricing.';
+    return autoReplies.pricingEmptyText || DEFAULT_AUTO_REPLIES.pricingEmptyText;
   }
+
+  const header =
+    autoReplies.pricingHeader !== undefined && autoReplies.pricingHeader !== ''
+      ? autoReplies.pricingHeader
+      : DEFAULT_AUTO_REPLIES.pricingHeader;
+  const footer =
+    autoReplies.pricingFooter !== undefined
+      ? autoReplies.pricingFooter
+      : DEFAULT_AUTO_REPLIES.pricingFooter;
 
   const lines = activePlans.map((plan) => {
     const price = Number(plan.priceInr || 0).toLocaleString('en-IN');
@@ -53,12 +81,14 @@ export function formatPricingMessage(pricingPlans = []) {
     return `• ${plan.label}: ₹${price}${note}`;
   });
 
-  return [
-    'Here are our FSSAI License Renewal Plans:',
-    ...lines,
-    '',
-    'How would you like to proceed?',
-  ].join('\n');
+  const parts = [];
+  if (header) parts.push(header);
+  parts.push(...lines);
+  if (footer) {
+    parts.push('');
+    parts.push(footer);
+  }
+  return parts.join('\n');
 }
 
 async function logServiceReply({
@@ -173,8 +203,17 @@ async function handleIncomingMessage(tenant, phoneNumberId, message) {
     return;
   }
 
+  const replies = { ...DEFAULT_AUTO_REPLIES, ...(tenant.autoReplies || {}) };
+
   if (isSeePricing) {
-    const pricingText = formatPricingMessage(tenant.pricingPlans || []);
+    const pricingText = formatPricingMessage(tenant.pricingPlans || [], replies);
+    const docsTitle = String(replies.docsButtonTitle || DEFAULT_AUTO_REPLIES.docsButtonTitle)
+      .trim()
+      .slice(0, 20);
+    const renewTitle = String(replies.renewButtonTitle || DEFAULT_AUTO_REPLIES.renewButtonTitle)
+      .trim()
+      .slice(0, 20);
+
     try {
       const response = await sendInteractiveButtons({
         phoneNumberId,
@@ -182,8 +221,8 @@ async function handleIncomingMessage(tenant, phoneNumberId, message) {
         to: fromPhone,
         bodyText: pricingText,
         buttons: [
-          { id: 'DOCS_REQUIRED', title: 'Required Documents' },
-          { id: 'PROCEED_RENEW', title: 'Start Renewal' },
+          { id: 'DOCS_REQUIRED', title: docsTitle },
+          { id: 'PROCEED_RENEW', title: renewTitle },
         ],
       });
       await logServiceReply({
@@ -207,15 +246,7 @@ async function handleIncomingMessage(tenant, phoneNumberId, message) {
   }
 
   if (buttonReplyId === 'DOCS_REQUIRED') {
-    const docsText = [
-      'Please share the following documents for your FSSAI License Renewal:',
-      '1. Existing FSSAI License copy',
-      '2. Aadhaar & PAN card',
-      '3. Passport-size photo',
-      '4. Address proof (electricity bill / rent agreement)',
-      '',
-      'You can reply directly here with the documents or photos.',
-    ].join('\n');
+    const docsText = replies.docsReplyText || DEFAULT_AUTO_REPLIES.docsReplyText;
 
     try {
       const response = await sendTextMessage({
@@ -245,8 +276,7 @@ async function handleIncomingMessage(tenant, phoneNumberId, message) {
   }
 
   if (buttonReplyId === 'PROCEED_RENEW') {
-    const confirmText =
-      'Thank you! Our FSSAI compliance team has received your renewal request and will contact you shortly to complete the process.';
+    const confirmText = replies.renewReplyText || DEFAULT_AUTO_REPLIES.renewReplyText;
 
     try {
       const response = await sendTextMessage({
@@ -355,7 +385,7 @@ async function processWebhookPayload(payload) {
           { 'whatsapp.phoneNumberId': String(phoneNumberId) },
         ],
       }).select(
-        '_id name whatsapp.phoneNumberId whatsapp.phoneNumbers whatsapp.accessTokenEnc pricingPlans'
+        '_id name whatsapp.phoneNumberId whatsapp.phoneNumbers whatsapp.accessTokenEnc pricingPlans autoReplies'
       );
 
       if (!tenant) {

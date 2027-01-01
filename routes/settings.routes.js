@@ -60,6 +60,7 @@ function formatSettingsResponse(tenant) {
     isConnected: Boolean(tenant.whatsapp?.isConnected),
     hasAccessToken: Boolean(tenant.whatsapp?.accessTokenEnc),
     pricingPlans: tenant.pricingPlans || [],
+    autoReplies: tenant.autoReplies || {},
     dailyLimit: tenant.dailyLimit ?? 250,
     reminderRules: tenant.reminderRules || { '30d': true, '7d': true, '1d': true },
     sendTime: tenant.sendTime || '10:00',
@@ -167,6 +168,80 @@ router.put('/', requireRole('OWNER', 'ADMIN'), async (req, res) => {
       });
     }
     res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/settings/auto-replies — customize pricing message & interactive button replies
+router.put('/auto-replies', requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  try {
+    const tenant = await Tenant.findById(req.user.tenantId);
+    if (!tenant) {
+      return res.status(404).json({ error: 'Workspace not found' });
+    }
+
+    const {
+      pricingHeader,
+      pricingFooter,
+      pricingEmptyText,
+      docsButtonTitle,
+      docsReplyText,
+      renewButtonTitle,
+      renewReplyText,
+    } = req.body;
+
+    if (docsButtonTitle !== undefined) {
+      const title = String(docsButtonTitle).trim();
+      if (!title || title.length > 20) {
+        return res.status(400).json({
+          error: 'docsButtonTitle must be between 1 and 20 characters',
+        });
+      }
+      tenant.autoReplies.docsButtonTitle = title;
+    }
+
+    if (renewButtonTitle !== undefined) {
+      const title = String(renewButtonTitle).trim();
+      if (!title || title.length > 20) {
+        return res.status(400).json({
+          error: 'renewButtonTitle must be between 1 and 20 characters',
+        });
+      }
+      tenant.autoReplies.renewButtonTitle = title;
+    }
+
+    if (pricingHeader !== undefined) {
+      tenant.autoReplies.pricingHeader = String(pricingHeader).trim();
+    }
+    if (pricingFooter !== undefined) {
+      tenant.autoReplies.pricingFooter = String(pricingFooter).trim();
+    }
+    if (pricingEmptyText !== undefined) {
+      tenant.autoReplies.pricingEmptyText = String(pricingEmptyText).trim();
+    }
+    if (docsReplyText !== undefined) {
+      const text = String(docsReplyText).trim();
+      if (!text) {
+        return res.status(400).json({ error: 'docsReplyText cannot be empty' });
+      }
+      tenant.autoReplies.docsReplyText = text;
+    }
+    if (renewReplyText !== undefined) {
+      const text = String(renewReplyText).trim();
+      if (!text) {
+        return res.status(400).json({ error: 'renewReplyText cannot be empty' });
+      }
+      tenant.autoReplies.renewReplyText = text;
+    }
+
+    tenant.markModified('autoReplies');
+    await tenant.save();
+
+    return res.json({
+      message: 'Auto-reply messages saved',
+      autoReplies: tenant.autoReplies,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 
