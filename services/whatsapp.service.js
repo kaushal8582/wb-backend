@@ -337,6 +337,50 @@ export async function updateBusinessProfile({
   return parseMetaResponse(response);
 }
 
+export async function uploadMediaFromUrl({
+  phoneNumberId,
+  accessToken,
+  imageUrl,
+  graphVersion,
+}) {
+  assertCredentials({ phoneNumberId, accessToken });
+  const version = getGraphVersion(graphVersion);
+
+  const imgRes = await fetch(imageUrl);
+  if (!imgRes.ok) {
+    throw new Error(`Failed to download header image (${imgRes.status})`);
+  }
+
+  const rawType = imgRes.headers.get('content-type') || 'image/jpeg';
+  const contentType = rawType.split(';')[0].trim() || 'image/jpeg';
+  const buffer = await imgRes.arrayBuffer();
+  const ext = contentType.includes('png') ? 'png' : 'jpg';
+
+  const formData = new FormData();
+  formData.append('messaging_product', 'whatsapp');
+  formData.append(
+    'file',
+    new Blob([buffer], { type: contentType }),
+    `header.${ext}`
+  );
+
+  const uploadUrl = `${GRAPH_BASE_URL}/${version}/${phoneNumberId}/media`;
+  const uploadRes = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: formData,
+  });
+
+  const data = await parseMetaResponse(uploadRes);
+  if (!data?.id) {
+    throw new Error('WhatsApp media upload did not return a media ID');
+  }
+
+  return String(data.id);
+}
+
 export async function uploadProfilePicture({
   appId,
   accessToken,

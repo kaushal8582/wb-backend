@@ -5,7 +5,11 @@ import MessageLog from '../models/MessageLog.js';
 import CreditTransaction from '../models/CreditTransaction.js';
 import { decrypt } from '../utils/crypto.js';
 import { resolveTenantSender } from '../utils/sender.js';
-import { fetchTemplates, sendTemplateMessage } from '../services/whatsapp.service.js';
+import {
+  fetchTemplates,
+  sendTemplateMessage,
+  uploadMediaFromUrl,
+} from '../services/whatsapp.service.js';
 
 const TEMPLATE_NAME = 'hindi_template_name';
 const LANGUAGE_CODE = 'en';
@@ -140,11 +144,12 @@ async function processTenantReminders(tenant, todayRange) {
   const contacts = await query;
   tenantSummary.totalEligible = contacts.length;
 
-  // Resolve default header image once per tenant (falls back to Meta sample image if template requires IMAGE header)
+  // Resolve default header image once per tenant (upload sample image via Media API to avoid 131053)
   let headerImageUrl =
     tenant.whatsapp?.defaultHeaderImageUrl ||
     process.env.WA_DEFAULT_HEADER_IMAGE_URL ||
     undefined;
+  let headerMediaId;
 
   if (!headerImageUrl && tenant.whatsapp?.wabaId) {
     try {
@@ -161,7 +166,17 @@ async function processTenantReminders(tenant, todayRange) {
         String(headerComp.format).toUpperCase() === 'IMAGE' &&
         headerComp.example?.header_handle?.[0]
       ) {
-        headerImageUrl = headerComp.example.header_handle[0];
+        const sampleUrl = headerComp.example.header_handle[0];
+        try {
+          headerMediaId = await uploadMediaFromUrl({
+            phoneNumberId: sender.phoneNumberId,
+            accessToken,
+            imageUrl: sampleUrl,
+          });
+        } catch (uploadErr) {
+          console.warn(`[Cron][${tenant.slug}] Media upload failed, using URL:`, uploadErr.message);
+          headerImageUrl = sampleUrl;
+        }
       }
     } catch (err) {
       console.warn(`[Cron][${tenant.slug}] Could not resolve header image:`, err.message);
@@ -181,7 +196,8 @@ async function processTenantReminders(tenant, todayRange) {
           contact.licenceNo,
           formatExpiryDate(contact.expiryDate),
         ],
-        headerImageUrl,
+        headerImageUrl: headerMediaId ? undefined : headerImageUrl,
+        headerMediaId,
       });
 
       const wamid = response?.messages?.[0]?.id;

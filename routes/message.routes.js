@@ -10,6 +10,7 @@ import { resolveTenantSender } from '../utils/sender.js';
 import {
   fetchTemplates,
   sendTemplateMessage,
+  uploadMediaFromUrl,
 } from '../services/whatsapp.service.js';
 
 const router = express.Router();
@@ -127,7 +128,19 @@ async function resolveTemplateMeta({
             String(headerComp.format).toUpperCase() === 'IMAGE' &&
             headerComp.example?.header_handle?.[0]
           ) {
-            headerImageUrl = headerComp.example.header_handle[0];
+            const sampleUrl = headerComp.example.header_handle[0];
+            // Upload Meta's scontent sample image to WhatsApp Media API to avoid error 131053 (403 Forbidden)
+            try {
+              headerMediaId = await uploadMediaFromUrl({
+                phoneNumberId: creds.phoneNumberId,
+                accessToken: creds.accessToken,
+                imageUrl: sampleUrl,
+              });
+              headerImageUrl = undefined;
+            } catch (uploadErr) {
+              console.warn('[Messages] Header media upload failed, falling back to URL:', uploadErr.message);
+              headerImageUrl = sampleUrl;
+            }
           }
         }
       }
