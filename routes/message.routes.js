@@ -20,6 +20,7 @@ const DEFAULT_TEMPLATE_NAME = 'hindi_template_name';
 const DEFAULT_LANGUAGE_CODE = 'en';
 const DEFAULT_CATEGORY = 'UTILITY';
 const UTILITY_RATE_INR = 0.115;
+const MARKETING_RATE_INR = 0.8631;
 
 function roundInr(value) {
   return Number(Number(value).toFixed(4));
@@ -70,26 +71,41 @@ function getTenantWhatsAppCreds(
   };
 }
 
-async function resolveHeaderImageUrl({
+function countTemplateBodyVars(bodyText) {
+  const matches = [...String(bodyText || '').matchAll(/\{\{(\d+)\}\}/g)].map((m) =>
+    Number(m[1])
+  );
+  return matches.length > 0 ? Math.max(...matches) : 0;
+}
+
+function buildContactParameters(contact, varCount = 3) {
+  const base = [
+    contact.name,
+    contact.licenceNo,
+    formatExpiryDate(contact.expiryDate),
+  ];
+  if (varCount <= 0) return [];
+  return Array.from({ length: varCount }, (_, idx) => base[idx % base.length]);
+}
+
+async function resolveTemplateMeta({
   explicitUrl,
   explicitMediaId,
   tenant,
   creds,
   templateName,
 }) {
-  if (explicitMediaId) return { headerMediaId: explicitMediaId, headerImageUrl: undefined };
-
-  const configured =
+  const configuredUrl =
     (explicitUrl && String(explicitUrl).trim()) ||
     tenant.whatsapp?.defaultHeaderImageUrl ||
     process.env.WA_DEFAULT_HEADER_IMAGE_URL ||
     '';
 
-  if (configured) {
-    return { headerImageUrl: configured, headerMediaId: undefined };
-  }
+  let headerImageUrl = explicitMediaId ? undefined : configuredUrl || undefined;
+  let headerMediaId = explicitMediaId || undefined;
+  let bodyVarCount = 3;
 
-  // Auto-fallback: if the template on Meta requires an IMAGE header, use its sample header_handle URL
+  // Fetch template definition once to match exact body var count and fallback header image
   if (creds.wabaId) {
     try {
       const tplRes = await fetchTemplates({
@@ -97,25 +113,30 @@ async function resolveHeaderImageUrl({
         accessToken: creds.accessToken,
       });
       const tpl = (tplRes?.data || []).find((t) => t.name === templateName);
-      const headerComp = (tpl?.components || []).find(
-        (c) => String(c.type).toUpperCase() === 'HEADER'
-      );
-      if (
-        headerComp &&
-        String(headerComp.format).toUpperCase() === 'IMAGE' &&
-        headerComp.example?.header_handle?.[0]
-      ) {
-        return {
-          headerImageUrl: headerComp.example.header_handle[0],
-          headerMediaId: undefined,
-        };
+      if (tpl) {
+        const comps = Array.isArray(tpl.components) ? tpl.components : [];
+        const bodyComp = comps.find((c) => String(c.type).toUpperCase() === 'BODY');
+        bodyVarCount = countTemplateBodyVars(bodyComp?.text);
+
+        if (!headerImageUrl && !headerMediaId) {
+          const headerComp = comps.find(
+            (c) => String(c.type).toUpperCase() === 'HEADER'
+          );
+          if (
+            headerComp &&
+            String(headerComp.format).toUpperCase() === 'IMAGE' &&
+            headerComp.example?.header_handle?.[0]
+          ) {
+            headerImageUrl = headerComp.example.header_handle[0];
+          }
+        }
       }
     } catch (err) {
-      console.warn('[Messages] Could not auto-resolve template header image:', err.message);
+      console.warn('[Messages] Could not auto-resolve template metadata:', err.message);
     }
   }
 
-  return { headerImageUrl: undefined, headerMediaId: undefined };
+  return { headerImageUrl, headerMediaId, bodyVarCount };
 }
 
 async function sendReminderToContact(
@@ -128,25 +149,21 @@ async function sendReminderToContact(
     category = DEFAULT_CATEGORY,
     headerImageUrl,
     headerMediaId,
+    resolvedMeta,
   } = {}
 ) {
   const tenantId = tenant._id;
-  const parameters = [
-    contact.name,
-    contact.licenceNo,
-    formatExpiryDate(contact.expiryDate),
-  ];
+  const meta =
+    resolvedMeta ||
+    (await resolveTemplateMeta({
+      explicitUrl: headerImageUrl,
+      explicitMediaId: headerMediaId,
+      tenant,
+      creds,
+      templateName,
+    }));
 
-  const resolved =
-    headerImageUrl || headerMediaId
-      ? { headerImageUrl, headerMediaId }
-      : await resolveHeaderImageUrl({
-          explicitUrl: headerImageUrl,
-          explicitMediaId: headerMediaId,
-          tenant,
-          creds,
-          templateName,
-        });
+  const parameters = buildContactParameters(contact, meta.bodyVarCount);
 
   try {
     const response = await sendTemplateMessage({
@@ -156,13 +173,18 @@ async function sendReminderToContact(
       templateName,
       languageCode,
       parameters,
-      headerImageUrl: resolved.headerMediaId ? undefined : resolved.headerImageUrl,
-      headerMediaId: resolved.headerMediaId,
+      headerImageUrl: meta.headerMediaId ? undefined : meta.headerImageUrl,
+      headerMediaId: meta.headerMediaId,
     });
 
     const wamid = response?.messages?.[0]?.id;
     const now = new Date();
-    const costInr = category === 'UTILITY' ? UTILITY_RATE_INR : 0;
+    const costInr =
+      String(category).toUpperCase() === 'MARKETING'
+        ? MARKETING_RATE_INR
+        : String(category).toUpperCase() === 'UTILITY'
+        ? UTILITY_RATE_INR
+        : 0;
 
     const logData = {
       tenantId,
@@ -302,8 +324,8 @@ router.post('/bulk-send', async (req, res) => {
     const tenant = await Tenant.findById(req.user.tenantId);
     const creds = getTenantWhatsAppCreds(tenant, { senderPhoneNumberId });
 
-    // Resolve header image once for the whole bulk batch
-    const resolvedHeader = await resolveHeaderImageUrl({
+    // Resolve template metadata (body var count + header image) once for the whole bulk batch
+    const resolvedMeta = await resolveTemplateMeta({
       explicitUrl: headerImageUrl,
       explicitMediaId: headerMediaId,
       tenant,
@@ -342,8 +364,7 @@ router.post('/bulk-send', async (req, res) => {
         templateName,
         languageCode,
         category,
-        headerImageUrl: resolvedHeader.headerImageUrl,
-        headerMediaId: resolvedHeader.headerMediaId,
+        resolvedMeta,
       });
 
       if (outcome.ok) {
