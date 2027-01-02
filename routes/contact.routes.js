@@ -3,6 +3,7 @@ import express from 'express';
 import mongoose from 'mongoose';
 import multer from 'multer';
 import csvParser from 'csv-parser';
+import * as XLSX from 'xlsx';
 import Contact from '../models/Contact.js';
 import MessageLog from '../models/MessageLog.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -12,18 +13,57 @@ const router = express.Router();
 
 router.use(requireAuth);
 
+const IST_TIMEZONE = 'Asia/Kolkata';
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function getIstDateKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const y = parts.find((p) => p.type === 'year').value;
+  const m = parts.find((p) => p.type === 'month').value;
+  const d = parts.find((p) => p.type === 'day').value;
+  return `${y}-${m}-${d}`;
+}
+
+function buildDateMatchCondition(fromKey, toKey) {
+  const start = new Date(`${fromKey}T00:00:00.000+05:30`);
+  const end = new Date(`${toKey}T23:59:59.999+05:30`);
+  return {
+    $or: [
+      { importDate: { $gte: fromKey, $lte: toKey } },
+      {
+        $and: [
+          { $or: [{ importDate: null }, { importDate: { $exists: false } }] },
+          { createdAt: { $gte: start, $lte: end } },
+        ],
+      },
+    ],
+  };
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
+    const lower = (file.originalname || '').toLowerCase();
     const isCsv =
       file.mimetype === 'text/csv' ||
+      file.mimetype === 'application/csv' ||
+      lower.endsWith('.csv');
+    const isExcel =
+      file.mimetype === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
       file.mimetype === 'application/vnd.ms-excel' ||
-      file.originalname.toLowerCase().endsWith('.csv');
-    if (isCsv) {
+      lower.endsWith('.xlsx') ||
+      lower.endsWith('.xls');
+
+    if (isCsv || isExcel) {
       return cb(null, true);
     }
-    return cb(new Error('Only CSV files are allowed'));
+    return cb(new Error('Only CSV and Excel (.xlsx, .xls) files are allowed'));
   },
 });
 
@@ -43,10 +83,26 @@ function endOfDaysFromNow(days) {
 function normalizeRowKeys(row) {
   const normalized = {};
   for (const [key, value] of Object.entries(row)) {
-    const cleanKey = key.replace(/^\uFEFF/, '').trim().toLowerCase();
+    const cleanKey = String(key).replace(/^\uFEFF/, '').trim().toLowerCase();
     normalized[cleanKey] = typeof value === 'string' ? value.trim() : value;
   }
   return normalized;
+}
+
+function parseDateValue(raw) {
+  if (!raw && raw !== 0) return null;
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : raw;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // Handle Excel serial date numbers if present
+    const parsed = XLSX.SSF.parse_date_code(raw);
+    if (parsed && parsed.y && parsed.m && parsed.d) {
+      return new Date(Date.UTC(parsed.y, parsed.m - 1, parsed.d));
+    }
+  }
+  const d = new Date(String(raw).trim());
+  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 function parseCsvBuffer(buffer) {
@@ -60,6 +116,14 @@ function parseCsvBuffer(buffer) {
   });
 }
 
+function parseExcelBuffer(buffer) {
+  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+  const firstSheetName = workbook.SheetNames[0];
+  if (!firstSheetName) return [];
+  const sheet = workbook.Sheets[firstSheetName];
+  return XLSX.utils.sheet_to_json(sheet, { defval: '' });
+}
+
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -68,11 +132,77 @@ function isValidObjectId(id) {
   return mongoose.Types.ObjectId.isValid(id);
 }
 
-// GET /api/contacts — tenant-scoped list with filters & search
+// GET /api/contacts/import-dates — day-wise summary of created/imported contacts (IST)
+router.get('/import-dates', async (req, res) => {
+  try {
+    const tenantObjectId = new mongoose.Types.ObjectId(req.user.tenantId);
+    const today = getIstDateKey();
+
+    const yesterdayDate = new Date();
+    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+    const yesterday = getIstDateKey(yesterdayDate);
+
+    const rows = await Contact.aggregate([
+      { $match: { tenantId: tenantObjectId } },
+      {
+        $project: {
+          dateKey: {
+            $ifNull: [
+              '$importDate',
+              {
+                $dateToString: {
+                  format: '%Y-%m-%d',
+                  date: '$createdAt',
+                  timezone: IST_TIMEZONE,
+                },
+              },
+            ],
+          },
+          source: { $ifNull: ['$source', 'MANUAL'] },
+        },
+      },
+      {
+        $group: {
+          _id: '$dateKey',
+          count: { $sum: 1 },
+          manual: { $sum: { $cond: [{ $eq: ['$source', 'MANUAL'] }, 1, 0] } },
+          csv: { $sum: { $cond: [{ $eq: ['$source', 'CSV'] }, 1, 0] } },
+          excel: { $sum: { $cond: [{ $eq: ['$source', 'EXCEL'] }, 1, 0] } },
+        },
+      },
+      { $sort: { _id: -1 } },
+      { $limit: 60 },
+    ]);
+
+    const dates = rows.map((r) => ({
+      date: r._id,
+      count: r.count,
+      manual: r.manual,
+      csv: r.csv,
+      excel: r.excel,
+    }));
+
+    res.json({ today, yesterday, dates });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/contacts — tenant-scoped list with renewal & day-wise import filters
 router.get('/', async (req, res) => {
   try {
     const tenantId = req.user.tenantId;
-    const { filter, search, renewalStatus, page = '1', limit = '50' } = req.query;
+    const {
+      filter,
+      search,
+      renewalStatus,
+      importDate,
+      fromDate,
+      toDate,
+      source,
+      page = '1',
+      limit = '50',
+    } = req.query;
 
     const conditions = [{ tenantId }];
 
@@ -85,6 +215,10 @@ router.get('/', async (req, res) => {
 
     if (renewalStatus && ['ACTIVE', 'PENDING', 'RENEWED'].includes(renewalStatus)) {
       conditions.push({ renewalStatus });
+    }
+
+    if (source && ['MANUAL', 'CSV', 'EXCEL'].includes(String(source).toUpperCase())) {
+      conditions.push({ source: String(source).toUpperCase() });
     }
 
     const activeFilters = new Set();
@@ -102,10 +236,30 @@ router.get('/', async (req, res) => {
       'renewed',
       'neverMessaged',
       'failedLast',
+      'addedToday',
     ]) {
       if (req.query[key] === 'true') {
         activeFilters.add(key);
       }
+    }
+
+    // Day-wise import/created filters (IST)
+    if (activeFilters.has('addedToday')) {
+      const todayKey = getIstDateKey();
+      conditions.push(buildDateMatchCondition(todayKey, todayKey));
+    } else if (importDate && DATE_KEY_REGEX.test(String(importDate))) {
+      const key = String(importDate);
+      conditions.push(buildDateMatchCondition(key, key));
+    } else if (fromDate || toDate) {
+      const fromKey =
+        fromDate && DATE_KEY_REGEX.test(String(fromDate))
+          ? String(fromDate)
+          : '1970-01-01';
+      const toKey =
+        toDate && DATE_KEY_REGEX.test(String(toDate))
+          ? String(toDate)
+          : '2999-12-31';
+      conditions.push(buildDateMatchCondition(fromKey, toKey));
     }
 
     const today = startOfDay();
@@ -166,7 +320,7 @@ router.get('/', async (req, res) => {
     const skip = (pageNum - 1) * limitNum;
 
     const [contacts, total] = await Promise.all([
-      Contact.find(query).sort({ expiryDate: 1 }).skip(skip).limit(limitNum),
+      Contact.find(query).sort({ createdAt: -1, expiryDate: 1 }).skip(skip).limit(limitNum),
       Contact.countDocuments(query),
     ]);
 
@@ -184,15 +338,29 @@ router.get('/', async (req, res) => {
   }
 });
 
-// POST /api/contacts/import — tenant-scoped bulk CSV import
+// POST /api/contacts/import — tenant-scoped bulk CSV / Excel (.xlsx, .xls) import
 router.post('/import', upload.single('file'), async (req, res) => {
   if (!req.file) {
-    return res.status(400).json({ error: 'CSV file is required (field name: file)' });
+    return res.status(400).json({
+      error: 'CSV or Excel file is required (field name: file)',
+    });
   }
 
   try {
     const tenantId = req.user.tenantId;
-    const rawRows = await parseCsvBuffer(req.file.buffer);
+    const lowerName = (req.file.originalname || '').toLowerCase();
+    const isExcel = lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls');
+    const source = isExcel ? 'EXCEL' : 'CSV';
+
+    const requestedDate = String(req.body?.importDate || '').trim();
+    const importDate = DATE_KEY_REGEX.test(requestedDate)
+      ? requestedDate
+      : getIstDateKey();
+
+    const rawRows = isExcel
+      ? parseExcelBuffer(req.file.buffer)
+      : await parseCsvBuffer(req.file.buffer);
+
     const errors = [];
     const operations = [];
     const validStatuses = ['ACTIVE', 'PENDING', 'RENEWED'];
@@ -201,20 +369,20 @@ router.post('/import', upload.single('file'), async (req, res) => {
       const row = normalizeRowKeys(rawRow);
       const rowNum = idx + 2;
 
-      const name = row.name || '';
+      const name = String(row.name || '').trim();
       const phone = normalizePhone(row.phone || row.mobile || '');
-      const licenceNo =
+      const licenceNo = String(
         row.licenceno ||
-        row.licenseno ||
-        row.licence_no ||
-        row.license_no ||
-        row.fssai ||
-        row.fssai_no ||
-        '';
-      const rawExpiry = row.expirydate || row.expiry_date || row.expiry || '';
-      const expiryDate = rawExpiry ? new Date(rawExpiry) : null;
+          row.licenseno ||
+          row.licence_no ||
+          row.license_no ||
+          row.fssai ||
+          row.fssai_no ||
+          ''
+      ).trim();
+      const expiryDate = parseDateValue(row.expirydate || row.expiry_date || row.expiry);
 
-      if (!name || !phone || !licenceNo || !expiryDate || Number.isNaN(expiryDate.getTime())) {
+      if (!name || !phone || !licenceNo || !expiryDate) {
         errors.push({
           row: rowNum,
           reason: 'Missing or invalid required fields (name, phone, licenceNo, expiryDate)',
@@ -227,9 +395,15 @@ router.post('/import', upload.single('file'), async (req, res) => {
         phone,
         licenceNo,
         expiryDate,
+        importDate,
+        source,
       };
 
-      const rawStatus = (row.renewalstatus || row.renewal_status || row.status || '').toUpperCase();
+      const rawStatus = String(
+        row.renewalstatus || row.renewal_status || row.status || ''
+      )
+        .trim()
+        .toUpperCase();
       if (rawStatus && validStatuses.includes(rawStatus)) {
         setFields.renewalStatus = rawStatus;
       }
@@ -266,6 +440,8 @@ router.post('/import', upload.single('file'), async (req, res) => {
     }
 
     res.json({
+      source,
+      importDate,
       totalRows: rawRows.length,
       inserted,
       updated,
@@ -297,7 +473,7 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// POST /api/contacts — create contact under current tenant
+// POST /api/contacts — create contact under current tenant (tagged with today's IST importDate)
 router.post('/', async (req, res) => {
   try {
     const { name, phone, licenceNo, expiryDate, renewalStatus, optedOut } = req.body;
@@ -309,6 +485,8 @@ router.post('/', async (req, res) => {
       phone: cleanPhone,
       licenceNo,
       expiryDate,
+      importDate: getIstDateKey(),
+      source: 'MANUAL',
       ...(renewalStatus ? { renewalStatus } : {}),
       ...(optedOut !== undefined ? { optedOut } : {}),
     });
@@ -395,9 +573,12 @@ router.delete('/:id', async (req, res) => {
   }
 });
 
-// Handle multer / CSV upload errors as JSON
+// Handle multer / CSV / Excel upload errors as JSON
 router.use((err, _req, res, _next) => {
-  if (err instanceof multer.MulterError || err.message === 'Only CSV files are allowed') {
+  if (
+    err instanceof multer.MulterError ||
+    err.message === 'Only CSV and Excel (.xlsx, .xls) files are allowed'
+  ) {
     return res.status(400).json({ error: err.message });
   }
   return res.status(500).json({ error: err.message || 'Internal server error' });
