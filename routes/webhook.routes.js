@@ -59,6 +59,39 @@ const DEFAULT_AUTO_REPLIES = {
     'Thank you! Our FSSAI compliance team has received your renewal request and will contact you shortly to complete the process.',
 };
 
+export function resolveAutoReplyButtons(autoReplies = {}) {
+  if (
+    autoReplies.buttonsCustomized ||
+    (Array.isArray(autoReplies.buttons) && autoReplies.buttons.length > 0)
+  ) {
+    return (autoReplies.buttons || []).map((b) => ({
+      id: String(b.id || '').trim(),
+      title: String(b.title || '').trim().slice(0, 20),
+      replyText: String(b.replyText || '').trim(),
+      isActive: b.isActive !== false,
+    }));
+  }
+
+  return [
+    {
+      id: 'DOCS_REQUIRED',
+      title: String(autoReplies.docsButtonTitle || DEFAULT_AUTO_REPLIES.docsButtonTitle)
+        .trim()
+        .slice(0, 20),
+      replyText: autoReplies.docsReplyText || DEFAULT_AUTO_REPLIES.docsReplyText,
+      isActive: true,
+    },
+    {
+      id: 'PROCEED_RENEW',
+      title: String(autoReplies.renewButtonTitle || DEFAULT_AUTO_REPLIES.renewButtonTitle)
+        .trim()
+        .slice(0, 20),
+      replyText: autoReplies.renewReplyText || DEFAULT_AUTO_REPLIES.renewReplyText,
+      isActive: true,
+    },
+  ];
+}
+
 export function formatPricingMessage(pricingPlans = [], autoReplies = {}) {
   const activePlans = pricingPlans.filter((p) => p && p.isActive !== false);
 
@@ -204,27 +237,30 @@ async function handleIncomingMessage(tenant, phoneNumberId, message) {
   }
 
   const replies = { ...DEFAULT_AUTO_REPLIES, ...(tenant.autoReplies || {}) };
+  const allButtons = resolveAutoReplyButtons(tenant.autoReplies || {});
+  const activeButtons = allButtons
+    .filter((b) => b.isActive !== false && b.title)
+    .slice(0, 3);
 
   if (isSeePricing) {
     const pricingText = formatPricingMessage(tenant.pricingPlans || [], replies);
-    const docsTitle = String(replies.docsButtonTitle || DEFAULT_AUTO_REPLIES.docsButtonTitle)
-      .trim()
-      .slice(0, 20);
-    const renewTitle = String(replies.renewButtonTitle || DEFAULT_AUTO_REPLIES.renewButtonTitle)
-      .trim()
-      .slice(0, 20);
 
     try {
-      const response = await sendInteractiveButtons({
-        phoneNumberId,
-        accessToken,
-        to: fromPhone,
-        bodyText: pricingText,
-        buttons: [
-          { id: 'DOCS_REQUIRED', title: docsTitle },
-          { id: 'PROCEED_RENEW', title: renewTitle },
-        ],
-      });
+      const response =
+        activeButtons.length > 0
+          ? await sendInteractiveButtons({
+              phoneNumberId,
+              accessToken,
+              to: fromPhone,
+              bodyText: pricingText,
+              buttons: activeButtons.map((b) => ({ id: b.id, title: b.title })),
+            })
+          : await sendTextMessage({
+              phoneNumberId,
+              accessToken,
+              to: fromPhone,
+              text: pricingText,
+            });
       await logServiceReply({
         tenant,
         phoneNumberId,
@@ -245,60 +281,35 @@ async function handleIncomingMessage(tenant, phoneNumberId, message) {
     return;
   }
 
-  if (buttonReplyId === 'DOCS_REQUIRED') {
-    const docsText = replies.docsReplyText || DEFAULT_AUTO_REPLIES.docsReplyText;
-
-    try {
-      const response = await sendTextMessage({
-        phoneNumberId,
-        accessToken,
-        to: fromPhone,
-        text: docsText,
-      });
-      await logServiceReply({
-        tenant,
-        phoneNumberId,
-        fromPhone,
-        replyTag: 'auto_reply:docs_required',
-        response,
-      });
-    } catch (err) {
-      console.error('[Webhook] DOCS_REQUIRED auto-reply failed:', err.message);
-      await logServiceReply({
-        tenant,
-        phoneNumberId,
-        fromPhone,
-        replyTag: 'auto_reply:docs_required',
-        error: err,
-      });
+  if (buttonReplyId) {
+    const matchedBtn = allButtons.find((b) => b.id === buttonReplyId);
+    if (!matchedBtn || !matchedBtn.replyText) {
+      console.warn(`[Webhook] No auto-reply configured for button ID: ${buttonReplyId}`);
+      return;
     }
-    return;
-  }
 
-  if (buttonReplyId === 'PROCEED_RENEW') {
-    const confirmText = replies.renewReplyText || DEFAULT_AUTO_REPLIES.renewReplyText;
-
+    const replyTag = `auto_reply:${buttonReplyId.toLowerCase()}`;
     try {
       const response = await sendTextMessage({
         phoneNumberId,
         accessToken,
         to: fromPhone,
-        text: confirmText,
+        text: matchedBtn.replyText,
       });
       await logServiceReply({
         tenant,
         phoneNumberId,
         fromPhone,
-        replyTag: 'auto_reply:proceed_renew',
+        replyTag,
         response,
       });
     } catch (err) {
-      console.error('[Webhook] PROCEED_RENEW auto-reply failed:', err.message);
+      console.error(`[Webhook] ${buttonReplyId} auto-reply failed:`, err.message);
       await logServiceReply({
         tenant,
         phoneNumberId,
         fromPhone,
-        replyTag: 'auto_reply:proceed_renew',
+        replyTag,
         error: err,
       });
     }

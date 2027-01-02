@@ -187,7 +187,58 @@ router.put('/auto-replies', requireRole('OWNER', 'ADMIN'), async (req, res) => {
       docsReplyText,
       renewButtonTitle,
       renewReplyText,
+      buttons,
     } = req.body;
+
+    if (buttons !== undefined) {
+      if (!Array.isArray(buttons)) {
+        return res.status(400).json({ error: 'buttons must be an array' });
+      }
+      if (buttons.length > 3) {
+        return res.status(400).json({
+          error: 'Meta WhatsApp supports a maximum of 3 reply buttons',
+        });
+      }
+
+      const usedIds = new Set();
+      const sanitizedButtons = [];
+      for (let i = 0; i < buttons.length; i += 1) {
+        const btn = buttons[i] || {};
+        const title = String(btn.title || '').trim();
+        const replyText = String(btn.replyText || '').trim();
+
+        if (!title || title.length > 20) {
+          return res.status(400).json({
+            error: `Button ${i + 1} title must be between 1 and 20 characters`,
+          });
+        }
+        if (!replyText) {
+          return res.status(400).json({
+            error: `Button ${i + 1} replyText cannot be empty`,
+          });
+        }
+
+        let id = String(btn.id || '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9_]+/g, '_')
+          .slice(0, 64);
+        if (!id || usedIds.has(id)) {
+          id = `BTN_${i + 1}_${Date.now().toString(36).toUpperCase()}`;
+        }
+        usedIds.add(id);
+
+        sanitizedButtons.push({
+          id,
+          title,
+          replyText,
+          isActive: btn.isActive !== false,
+        });
+      }
+
+      tenant.autoReplies.buttons = sanitizedButtons;
+      tenant.autoReplies.buttonsCustomized = true;
+    }
 
     if (docsButtonTitle !== undefined) {
       const title = String(docsButtonTitle).trim();

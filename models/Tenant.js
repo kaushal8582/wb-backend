@@ -142,6 +142,33 @@ const tenantSchema = new mongoose.Schema(
         default:
           'Thank you! Our FSSAI compliance team has received your renewal request and will contact you shortly to complete the process.',
       },
+      buttonsCustomized: {
+        type: Boolean,
+        default: false,
+      },
+      buttons: [
+        {
+          id: {
+            type: String,
+            required: true,
+            trim: true,
+          },
+          title: {
+            type: String,
+            required: true,
+            trim: true,
+          },
+          replyText: {
+            type: String,
+            required: true,
+            trim: true,
+          },
+          isActive: {
+            type: Boolean,
+            default: true,
+          },
+        },
+      ],
     },
     reminderRules: {
       '30d': {
